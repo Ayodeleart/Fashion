@@ -5,7 +5,7 @@ import { useRouter, usePathname } from "next/navigation";
 import { getSupabase } from "@/lib/supabase";
 import TimedCameraCapture from "@/components/measurement/TimedCameraCapture";
 import { estimateMeasurementsFromCaptures } from "@/lib/measurement";
-import { detectPose, warmUpPoseDetector, PoseDetectionError } from "@/lib/measurement/poseDetector";
+import { detectPose, warmUpPoseDetector, PoseDetectionError } from "@/lib/measurement/remotePoseDetector";
 
 type Step = "intro" | "capture-front" | "capture-side" | "processing" | "review" | "saved";
 
@@ -43,13 +43,8 @@ function cmToDisplay(cm: number, unit: "cm" | "in") {
   return unit === "cm" ? `${cm} cm` : `${(cm / 2.54).toFixed(1)} in`;
 }
 
-function loadImageEl(url: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Couldn't process one of those photos — please retake and try again."));
-    img.src = url;
-  });
+function dataUrlToBlob(dataUrl: string): Promise<Blob> {
+  return fetch(dataUrl).then((r) => r.blob());
 }
 
 export default function MeasurementsFlow() {
@@ -95,15 +90,11 @@ export default function MeasurementsFlow() {
       const heightNum = parseFloat(heightCm);
       if (!heightNum || heightNum <= 0) throw new Error("Enter your height to calibrate the measurement.");
 
-      // Runs BlazePose on-device (no photo ever leaves the browser), then
-      // feeds the landmarks into the geometric engine in lib/measurement —
-      // height-calibrated scale, per-shape depth ratios, Ramanujan
-      // ellipse circumference. Same approach as the TailorFit reference
-      // (github.com/krisgarg25/Tailor_ai_model): a robust pose extractor
-      // abstracts the messy pixels, deterministic geometry does the math,
-      // instead of asking a vision LLM to eyeball centimeters off a photo.
-      const [frontImg, sideImg] = await Promise.all([loadImageEl(frontUrl), loadImageEl(sideUrl)]);
-      const [front, side] = await Promise.all([detectPose(frontImg), detectPose(sideImg)]);
+      // Server-side pose detection (Python MediaPipe on Render), then the
+      // same local geometric engine as before — height-calibrated scale,
+      // per-shape depth ratios, Ramanujan ellipse circumference.
+      const [frontBlob, sideBlob] = await Promise.all([dataUrlToBlob(frontUrl), dataUrlToBlob(sideUrl)]);
+      const [front, side] = await Promise.all([detectPose(frontBlob), detectPose(sideBlob)]);
 
       const outcome = estimateMeasurementsFromCaptures(front, side, { kind: "height", heightCm: heightNum });
 

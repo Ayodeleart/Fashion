@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+mediapipe==0.10.14
+pillow
+numpy
+python-multipart
