@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { getSupabase } from "@/lib/supabase";
 import TimedCameraCapture from "@/components/measurement/TimedCameraCapture";
+import { estimateMeasurementsFromCaptures } from "@/lib/measurement";
+import { detectPose, warmUpPoseDetector, PoseDetectionError } from "@/lib/measurement/poseDetector";
 
 type Step = "intro" | "capture-front" | "capture-side" | "processing" | "review" | "saved";
 
@@ -14,15 +16,6 @@ type Measurements = {
   hipCm: number;
   armLengthCm: number;
   inseamCm: number;
-};
-
-type AnalyzeResponse = {
-  measurements?: Measurements;
-  weightKg?: number | null;
-  confidenceScore?: number | null;
-  anatomicalPass?: boolean;
-  developerNotes?: string;
-  error?: string;
 };
 
 const FIELD_LABELS: Record<keyof Measurements, string> = {
@@ -59,29 +52,6 @@ function loadImageEl(url: string): Promise<HTMLImageElement> {
   });
 }
 
-// Stacks the front and side captures into a single JPEG (front on top,
-// side on bottom) so the AI only has to process one image instead of two.
-async function compositeImages(frontUrl: string, sideUrl: string): Promise<string> {
-  const [front, side] = await Promise.all([loadImageEl(frontUrl), loadImageEl(sideUrl)]);
-  const targetWidth = 640;
-  const frontHeight = Math.round(front.height * (targetWidth / front.width));
-  const sideHeight = Math.round(side.height * (targetWidth / side.width));
-  const gap = 6;
-
-  const canvas = document.createElement("canvas");
-  canvas.width = targetWidth;
-  canvas.height = frontHeight + gap + sideHeight;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Couldn't process those photos — please try again.");
-
-  ctx.fillStyle = "#000000";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(front, 0, 0, targetWidth, frontHeight);
-  ctx.drawImage(side, 0, frontHeight + gap, targetWidth, sideHeight);
-
-  return canvas.toDataURL("image/jpeg", 0.85);
-}
-
 export default function MeasurementsFlow() {
   const router = useRouter();
   const pathname = usePathname();
@@ -99,6 +69,13 @@ export default function MeasurementsFlow() {
   const [saving, setSaving] = useState(false);
   const [processingMessageIndex, setProcessingMessageIndex] = useState(0);
 
+  // Start downloading the pose model as soon as this screen mounts, so
+  // it's already warm by the time the user has taken both photos instead
+  // of adding its download time to the processing step.
+  useEffect(() => {
+    warmUpPoseDetector();
+  }, []);
+
   // Cycle the processing copy so the wait doesn't feel frozen — purely
   // cosmetic, doesn't gate anything on the actual request.
   useEffect(() => {
@@ -115,41 +92,24 @@ export default function MeasurementsFlow() {
     setStep("processing");
     setError(null);
     try {
-      // Stack front+side into one image client-side before sending. Two
-      // separate image_url entries means Groq's vision pipeline processes
-      // two images (roughly double the preprocessing + image tokens); one
-      // combined image is meaningfully faster to analyze, which matters a
-      // lot on a platform with a hard function-duration ceiling.
-      const combinedImage = await compositeImages(frontUrl, sideUrl);
-      const approxBytes = (combinedImage.length * 3) / 4;
-      if (approxBytes > 3_500_000) {
-        throw new Error("That photo came out too large to send — try retaking in better light or standing a bit farther back.");
-      }
+      const heightNum = parseFloat(heightCm);
+      if (!heightNum || heightNum <= 0) throw new Error("Enter your height to calibrate the measurement.");
 
-      const res = await fetch("/api/ai/measure", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          combinedImage,
-          heightCm: parseFloat(heightCm) || 0,
-        }),
-      });
+      // Runs BlazePose on-device (no photo ever leaves the browser), then
+      // feeds the landmarks into the geometric engine in lib/measurement —
+      // height-calibrated scale, per-shape depth ratios, Ramanujan
+      // ellipse circumference. Same approach as the TailorFit reference
+      // (github.com/krisgarg25/Tailor_ai_model): a robust pose extractor
+      // abstracts the messy pixels, deterministic geometry does the math,
+      // instead of asking a vision LLM to eyeball centimeters off a photo.
+      const [frontImg, sideImg] = await Promise.all([loadImageEl(frontUrl), loadImageEl(sideUrl)]);
+      const [front, side] = await Promise.all([detectPose(frontImg), detectPose(sideImg)]);
 
-      let data: AnalyzeResponse = {};
-      try {
-        data = await res.json();
-      } catch {
-        throw new Error("Received an unexpected response — please try again.");
-      }
+      const outcome = estimateMeasurementsFromCaptures(front, side, { kind: "height", heightCm: heightNum });
 
-      if (!res.ok || data.error) throw new Error(data.error || "Something went wrong analyzing those photos.");
-
-      if (!data.anatomicalPass || !data.measurements) {
-        // The AI couldn't confidently read the photos — send the user back
-        // to the start of capture (front) with a clear reason and a chance
-        // to retake, rather than stranding them on the processing screen.
+      if ("rejected" in outcome) {
         setError(
-          data.developerNotes ||
+          outcome.rejected.map((issue) => issue.message).join(" ") ||
             "Couldn't get reliable measurements from those photos — make sure your full body is visible, in good lighting, against a plain background, then retake both photos."
         );
         setImageUrl(null);
@@ -158,21 +118,27 @@ export default function MeasurementsFlow() {
         return;
       }
 
-      setValues(data.measurements);
-      setWeightKg(data.weightKg ?? null);
-      setConfidenceScore(typeof data.confidenceScore === "number" ? data.confidenceScore : null);
-      setNotes(data.developerNotes ?? null);
+      const { fields, warnings } = outcome.result;
+      setValues({
+        shoulderCm: fields.shoulder?.valueCm ?? 0,
+        chestCm: fields.chest?.valueCm ?? 0,
+        waistCm: fields.waist?.valueCm ?? 0,
+        hipCm: fields.hip?.valueCm ?? 0,
+        armLengthCm: fields.sleeve?.valueCm ?? 0,
+        inseamCm: fields.inseam?.valueCm ?? 0,
+      });
+      setWeightKg(null); // the local engine doesn't estimate weight — never fabricated
+      const confidences = Object.values(fields)
+        .map((f) => f?.confidence)
+        .filter((c): c is number => typeof c === "number");
+      setConfidenceScore(confidences.length ? confidences.reduce((a, b) => a + b, 0) / confidences.length / 100 : null);
+      setNotes(warnings.length ? warnings.join(" ") : null);
       setStep("review");
     } catch (err) {
-      // A real fetch-level failure (offline, DNS, request never reached a
-      // server) throws a TypeError with "Failed to fetch" as the message.
-      // Any other TypeError was previously mislabeled as a connection
-      // problem, hiding the actual bug — narrow this so real errors surface.
-      const isNetworkError = err instanceof TypeError && /failed to fetch/i.test(err.message);
       console.error("[measure] analyze failed:", err);
       setError(
-        isNetworkError
-          ? "Couldn't reach the server — check your connection and try again."
+        err instanceof PoseDetectionError
+          ? err.message
           : err instanceof Error
           ? err.message
           : "Something went wrong analyzing those photos."
