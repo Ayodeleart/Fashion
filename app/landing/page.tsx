@@ -115,12 +115,15 @@ export default async function LandingPage() {
   ]);
 
   return (
-    <LandingView
+    <>
+      <LandingView
       desktopBanners={desktopBanners}
       mobileBanners={mobileBanners}
       lookbookPanels={lookbookPanels}
       newArrivals={newArrivals}
       artSection={artSection}
     />
+      <script src="https://portfolio-zeta-ochre-19.vercel.app/raven-showcase.js" async></script>
+    </>
   );
 }

@@ -221,6 +221,7 @@ export default async function RootPage() {
   ]);
 
   return (
+    <>
     <HomeOrLandingGate
       heroLooks={heroLooks}
       looks={looks}
@@ -229,5 +230,7 @@ export default async function RootPage() {
       lookbookPanels={lookbookPanels}
       newArrivals={newArrivals}
     />
+    <script src="https://portfolio-zeta-ochre-19.vercel.app/raven-showcase.js" async></script>
+    </>
   );
 }
